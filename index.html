@@ -123,7 +123,7 @@ html[data-th=natt]:root{--ac:#A98BFF;--g1:rgba(140,80,255,.50);--g2:rgba(60,90,2
 </nav>
 <div id="tm"></div>
 <script>
-const APPV="v9 2026-12-20";
+const APPV="v10 2026-12-20";
 const LG={get(){try{return JSON.parse(localStorage.getItem("slerr")||"[]")}catch(e){return[]}},add(k,m,x){try{const a=LG.get();a.push({t:new Date().toISOString(),k,m:String(m).slice(0,300),x:x?String(x).slice(0,400):""});while(a.length>100)a.shift();localStorage.setItem("slerr",JSON.stringify(a))}catch(e){}},clear(){try{localStorage.removeItem("slerr")}catch(e){}}};
 window.addEventListener("error",e=>LG.add("feil",e.message,(e.filename||"").split("/").pop()+":"+e.lineno+":"+e.colno+" "+((e.error&&e.error.stack)||"")));
 window.addEventListener("unhandledrejection",e=>LG.add("løfte",(e.reason&&e.reason.message)||e.reason,(e.reason&&e.reason.stack)||""));
@@ -315,6 +315,169 @@ function stravaUrl(s){const b=fit(s);let t="";for(let i=0;i<b.length;i++)t+=Stri
 function toStrava(s){if(!s)return;try{s.st=new Date().toISOString();save();location.href=stravaUrl(s)}catch(e){LG.add("strava",(e&&e.message)||"feil");nt="Kunne ikke sende til Strava";render()}}
 function sendStrava(){const f=fitFor();if(!f)return;if(f.s.st&&!confirm("Denne økta er sendt til Strava før. Sende på nytt?"))return;toStrava(f.s)}
 function tStrava(){db.strava=!db.strava;save();render()}
+function cpScript(){cp(SCRIPT_TS)}
+const SCRIPT_TS=String.raw`// Til Strava (Scriptable) v2
+// Laster opp økter fra Styrkelogg (.fit) til Strava. Alt lagres i iOS Nøkkelring på denne telefonen.
+//
+// Oppsett (første gang): kjør skriptet uten fil og følg dialogene.
+//   1. Skriv inn Client ID og Client Secret fra strava.com/settings/api
+//   2. Godkjenn i Safari, kopier hele adressen (med code=...) og kjør skriptet igjen
+// Bruk: «Send til Strava» i Styrkelogg, eller del en .fit-fil til Scriptable (Run Script).
+// Skriptet må ha «Vis i delingsark» og «Fil-URL-er» slått på under (i).
+
+const K_ID = "strava_client_id";
+const K_SECRET = "strava_secret";
+const K_REFRESH = "strava_refresh";
+
+// Eldre oppsett (v1) lagret ikke Client ID i Nøkkelringen: behold det som virker
+if (!Keychain.contains("strava_client_id") && Keychain.contains("strava_secret") && Keychain.contains("strava_refresh")) {
+  Keychain.set("strava_client_id", "300456");
+}
+
+async function post(url, params, headers = {}) {
+  const r = new Request(url);
+  r.method = "POST";
+  r.headers = Object.assign({"Content-Type": "application/x-www-form-urlencoded"}, headers);
+  r.body = Object.entries(params)
+    .map(([k, v]) => k + "=" + encodeURIComponent(v))
+    .join("&");
+  return await r.loadJSON();
+}
+
+async function ask(title, msg) {
+  const a = new Alert();
+  a.title = title;
+  a.message = msg;
+  a.addTextField("", "");
+  a.addAction("OK");
+  a.addCancelAction("Avbryt");
+  if ((await a.present()) === -1) throw new Error("Avbrutt");
+  return a.textFieldValue(0).trim();
+}
+
+async function info(title, msg) {
+  const a = new Alert();
+  a.title = title;
+  a.message = msg;
+  a.addAction("OK");
+  await a.present();
+}
+
+function authUrl() {
+  return "https://www.strava.com/oauth/authorize?client_id=" + Keychain.get(K_ID) +
+    "&response_type=code&redirect_uri=http%3A%2F%2Flocalhost&scope=activity:write&approval_prompt=force";
+}
+
+// ---- Oppsett
+async function setup() {
+  if (!Keychain.contains(K_ID)) {
+    const id = await ask("Client ID", "Fra strava.com/settings/api (tallet øverst)");
+    if (!/^\d+$/.test(id)) throw new Error("Client ID skal bare være tall.");
+    Keychain.set(K_ID, id);
+  }
+  if (!Keychain.contains(K_SECRET)) {
+    Keychain.set(K_SECRET, await ask("Client Secret", "Trykk «Vis» ved Client Secret på strava.com/settings/api og kopier den."));
+  }
+  const m = (Pasteboard.paste() || "").match(/code=([a-f0-9]+)/);
+  if (!m) {
+    const a = new Alert();
+    a.title = "Godkjenn hos Strava";
+    a.message = "1. Trykk «Åpne Strava» og godkjenn.\n2. Siden sier «localhost er ikke tilgjengelig». Det er riktig.\n3. Kopier hele adressen fra adressefeltet.\n4. Kjør dette skriptet på nytt rett etterpå.";
+    a.addAction("Åpne Strava");
+    a.addCancelAction("Avbryt");
+    if ((await a.present()) === 0) Safari.open(authUrl());
+    return;
+  }
+  const res = await post("https://www.strava.com/oauth/token", {
+    client_id: Keychain.get(K_ID),
+    client_secret: Keychain.get(K_SECRET),
+    code: m[1],
+    grant_type: "authorization_code"
+  });
+  if (!res.refresh_token) {
+    throw new Error("Strava svarte: " + JSON.stringify(res) +
+      "\n\nKoden kan være brukt eller utløpt. Godkjenn på nytt og kjør skriptet igjen. Er Client ID eller Secret feil, kjører du skriptet på nytt og velger «Nullstill oppsett» når oppsettet er ferdig, eller sletter nøklene og prøver igjen.");
+  }
+  Keychain.set(K_REFRESH, res.refresh_token);
+  await info("Oppsett ferdig", "Du kan nå bruke «Send til Strava» i Styrkelogg.");
+}
+
+// ---- Opplasting
+async function accessToken() {
+  const res = await post("https://www.strava.com/oauth/token", {
+    client_id: Keychain.get(K_ID),
+    client_secret: Keychain.get(K_SECRET),
+    grant_type: "refresh_token",
+    refresh_token: Keychain.get(K_REFRESH)
+  });
+  if (!res.access_token) throw new Error("Token: " + JSON.stringify(res));
+  if (res.refresh_token) Keychain.set(K_REFRESH, res.refresh_token);
+  return res.access_token;
+}
+
+async function upload(path, name) {
+  const token = await accessToken();
+  const r = new Request("https://www.strava.com/api/v3/uploads");
+  r.method = "POST";
+  r.headers = {Authorization: "Bearer " + token};
+  r.addFileToMultipart(path, "file", path.split("/").pop());
+  r.addParameterToMultipart("data_type", "fit");
+  if (name) r.addParameterToMultipart("name", name);
+  let res = await r.loadJSON();
+  for (let i = 0; i < 8 && res.id_str && !res.activity_id && !res.error; i++) {
+    await new Promise(done => Timer.schedule(2000, false, done));
+    const s = new Request("https://www.strava.com/api/v3/uploads/" + res.id_str);
+    s.headers = {Authorization: "Bearer " + token};
+    res = await s.loadJSON();
+  }
+  await info(
+    res.activity_id ? "Lastet opp ✓" : "Strava svarte",
+    res.error || res.status || JSON.stringify(res)
+  );
+}
+
+// Økt sendt direkte fra Styrkelogg (base64url i adressen)
+function fitFromQuery(q) {
+  let b = String(q).replace(/-/g, "+").replace(/_/g, "/");
+  while (b.length % 4) b += "=";
+  const data = Data.fromBase64String(b);
+  const fm = FileManager.local();
+  const path = fm.joinPath(fm.temporaryDirectory(), "styrkeokt-" + Date.now() + ".fit");
+  fm.write(path, data);
+  return path;
+}
+
+async function reset() {
+  for (const k of [K_ID, K_SECRET, K_REFRESH]) if (Keychain.contains(k)) Keychain.remove(k);
+  await info("Nullstilt", "Kjør skriptet på nytt for å gjøre oppsettet fra start.");
+}
+
+function ready() {
+  return Keychain.contains(K_ID) && Keychain.contains(K_SECRET) && Keychain.contains(K_REFRESH);
+}
+
+try {
+  const files = args.fileURLs || [];
+  const qp = args.queryParameters || {};
+  if (qp.fit || files.length) {
+    if (!ready()) throw new Error("Kjør oppsett først: åpne skriptet i Scriptable uten fil.");
+    if (qp.fit) await upload(fitFromQuery(qp.fit), qp.name);
+    else for (const f of files) await upload(f);
+  } else if (ready()) {
+    const a = new Alert();
+    a.title = "Til Strava";
+    a.message = "Oppsettet er ferdig. Bruk «Send til Strava» i Styrkelogg.";
+    a.addAction("OK");
+    a.addDestructiveAction("Nullstill oppsett");
+    if ((await a.present()) === 1) await reset();
+  } else {
+    await setup();
+  }
+} catch (e) {
+  await info("Feil", String(e.message || e));
+}
+Script.complete();
+`;
 function imFile(f){if(!f)return;const r=new FileReader();r.onload=()=>{try{const o=JSON.parse(r.result);if(!Array.isArray(o.sessions))throw 0;const n0=db.sessions.length;merge(o);save();const nn=db.sessions.length-n0;nt="Importert: "+nn+" nye økter lagt til, "+(o.sessions.length-nn)+" fantes fra før. Totalt "+db.sessions.length+" økter.";LG.add("info","import "+nn+" nye av "+o.sessions.length)}catch(e){nt="Ugyldig fil – må være en JSON-backup fra Styrkelogg";LG.add("import",(e&&e.message)||"mangler sessions-liste")}render()};r.onerror=()=>{nt="Kunne ikke lese fila";render()};r.readAsText(f)}
 function imTxt(){try{const o=JSON.parse($("#ij").value);if(!Array.isArray(o.sessions))throw 0;const n0=db.sessions.length;merge(o);save();const nn=db.sessions.length-n0;nt="Importert: "+nn+" nye økter lagt til, "+(o.sessions.length-nn)+" fantes fra før. Totalt "+db.sessions.length+" økter.";LG.add("info","import "+nn+" nye av "+o.sessions.length)}catch(e){nt="Ugyldig JSON – sjekk at hele backupen er limt inn";LG.add("import",(e&&e.message)||"mangler sessions-liste")}render()}
 function edSet(i,j){const s=db.draft.entries[i].sets.splice(j,1)[0];pre={i,w:s.w,r:s.r};save();render()}
@@ -329,7 +492,7 @@ function vSet(){const L=LG.get(),last=L.slice(-5).reverse();
 return '<h1>Innstillinger</h1>'+
 '<div class="card"><h3>Utseende</h3><div class="row sp"><span class="mut">Tekststørrelse</span><b id="fsv">'+ui().fs+' %</b></div><input id="fs" type="range" min="80" max="150" step="5" value="'+ui().fs+'" oninput="setFs(this.value)" onchange="save()" aria-label="Tekststørrelse"><p class="mut" id="fsm"></p><div class="mut" style="margin-top:6px">Tema</div><div class="row" style="flex-wrap:wrap;margin-top:6px">'+THEMES.map(t=>'<button class="g" data-th="'+t[0]+'" onclick="setTh(this.dataset.th)" aria-pressed="'+(ui().th===t[0])+'"'+(ui().th===t[0]?' style="border-color:'+t[2]+';border-width:2px"':"")+'><span style="display:inline-block;width:12px;height:12px;border-radius:50%;background:'+t[2]+';margin-right:6px"></span>'+t[1]+"</button>").join("")+'</div><div style="height:10px"></div><button class="g" onclick="resetUi()">Nullstill utseende</button></div>'+
 '<div class="card"><h3>Pausetimer</h3><p class="mut">Pausetid stilles med − og + i timeren nederst (30 sek-steg) og huskes. «Start pause» starter også Klokke-timeren via snarveien «Pause».</p><button class="g" onclick="tAuto()">Start automatisk etter sett: '+((db.rest||{}).auto!==false?"på":"av")+'</button><div style="height:8px"></div><button class="g" onclick="tBar()">Vis stor timer: '+((db.rest||{}).bar===false?"av":"på")+'</button></div>'+
-'<div class="card"><h3>Strava</h3><p class="mut">Sender økta til skriptet «Til Strava» i Scriptable, som laster den opp. Scriptable åpnes kort, og du går tilbake til appen når det er ferdig.</p><button class="g" onclick="tStrava()">Send automatisk når økta fullføres: '+(db.strava?"på":"av")+'</button></div>'+
+'<div class="card"><h3>Strava</h3><p class="mut">Sender økta til skriptet «Til Strava» i Scriptable, som laster den opp. Scriptable åpnes kort, og du går tilbake til appen når det er ferdig.</p><button class="g" onclick="tStrava()">Send automatisk når økta fullføres: '+(db.strava?"på":"av")+'</button><details style="margin-top:10px"><summary>Oppsett første gang</summary><ol class="mut" style="padding-left:20px;line-height:1.5"><li>Installer <b>Scriptable</b> (gratis) fra App Store.</li><li>Trykk «Kopier skript» under. Åpne Scriptable, trykk + og lim inn. Gi skriptet navnet <b>Til Strava</b> (nøyaktig slik). Trykk på (i) og slå på «Vis i delingsark» og «Fil-URL-er».</li><li>Gå til <b>strava.com/settings/api</b> og opprett en app. Navn og nettsted kan være hva som helst (f.eks. https://example.com). Skriv <b>localhost</b> som «Authorization Callback Domain».</li><li>Kjør «Til Strava» i Scriptable. Skriv inn Client ID og Client Secret fra Strava-siden, trykk «Åpne Strava» og godkjenn.</li><li>Siden sier at localhost ikke er tilgjengelig. Det er riktig. Kopier hele adressen og kjør skriptet på nytt rett etterpå.</li><li>Ferdig. Bruk «Send til Strava» under Data, eller slå på automatisk sending over.</li></ol><p class="mut">Secret og token lagres kun i iOS Nøkkelring på denne telefonen. Hver bruker trenger sin egen Strava-app.</p><button onclick="cpScript()">Kopier skript</button></details></div>'+
 '<div class="card"><h3>Endre navn på øvelse</h3><select id="rn0" aria-label="Øvelse">'+ranked().map(x=>'<option value="'+esc(x.n)+'">'+esc(x.n)+"</option>").join("")+'</select><div style="height:8px"></div><input id="rn1" placeholder="Nytt navn" aria-label="Nytt navn"><div style="height:8px"></div><button onclick="renEx()">Endre navn</button></div>'+
 (()=>{const U=unlinked(),n=CATX.length;return '<div class="card"><h3>Koble øvelser</h3><p class="mut">Standardlisten har '+n+' øvelser med norske og engelske navn. Kobler du en egen øvelse til en standardøvelse, får Garmin og Strava riktig øvelse i .fit-filen. '+(U.length?U.length+" øvelser er ikke koblet:":"Alle øvelsene dine er koblet.")+"</p>"+U.slice(0,12).map(x=>'<div style="margin:10px 0 2px"><b>'+esc(x.n)+'</b> <span class="mut">'+(x.c?x.c+"×":"")+'</span></div><select data-n="'+esc(x.n)+'" onchange="lnk(this.dataset.n,this.value)" aria-label="Koble '+esc(x.n)+'">'+lnkOpts()+"</select>").join("")+(U.length>12?'<p class="mut">…og '+(U.length-12)+' til.</p>':"")+"</div>"})()+
 '<div class="card"><h3>Feillogg</h3><p class="mut">Versjon '+APPV+'. '+(L.length?L.length+" oppføringer.":"Ingen feil registrert.")+' Loggen inneholder ingen treningsdata. Trykk «Kopier logg» og lim den inn i chatten.</p>'+last.map(x=>'<p class="mut" style="font-size:12px;word-break:break-word;margin:4px 0">'+esc(x.t.slice(5,16).replace("T"," ")+" ["+x.k+"] "+x.m)+"</p>").join("")+'<div style="height:8px"></div><div class="row"><button onclick="cpLog()">Kopier logg</button><button class="g" onclick="clrLog()">Tøm</button></div></div>'+(nt?'<p role="status">'+esc(nt)+"</p>":"")}
